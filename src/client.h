@@ -112,5 +112,10 @@ private:
     std::atomic<bool> pollNow_{false};
 };
 
+// Send one STAT on a transport the Client is not using and report what came
+// back within timeout: Ok, Bad (garbled) or NoAnswer. Used to find the
+// server's speed.
+StatResult probeStat(Transport& transport, std::chrono::milliseconds timeout);
+
 // Text for a drive bitmap, e.g. "Disks in drives 0, 1" or "No disks loaded".
 std::string describeMounted(uint16_t mounted);

@@ -309,9 +309,32 @@ void testDescribe()
 
 } // namespace
 
+void testProbe()
+{
+    Server server;
+    FakeTransport t(server);
+    check(probeStat(t, milliseconds(200)) == StatResult::Ok, "probe finds an answering server");
+
+    server.silent = true;
+    check(probeStat(t, milliseconds(100)) == StatResult::NoAnswer, "probe fails on a silent server");
+
+    server.silent = false;
+    server.corruptStat = true;
+    check(probeStat(t, milliseconds(100)) == StatResult::Bad, "probe rejects a garbled answer");
+
+    // Leftover bytes (e.g. from a previous speed) are discarded first.
+    server.corruptStat = false;
+    {
+        std::lock_guard<std::mutex> lock(server.mutex);
+        server.toClient.insert(server.toClient.end(), {0xFF, 0x00, 0x7E});
+    }
+    check(probeStat(t, milliseconds(200)) == StatResult::Ok, "probe ignores stale input");
+}
+
 int main()
 {
     testDescribe();
+    testProbe();
     testStatAnswered();
     testStatNoAnswer();
     testStatBad();

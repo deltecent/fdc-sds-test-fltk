@@ -52,12 +52,19 @@ speed, and load a disk image in Disk 0.
    these are named COM1, COM2, COM3, and so on. If you plugged in a USB
    serial adapter after starting the tester, click **Find Ports** first.
 3. In **Speed**, choose the same speed the drive server uses. 403.2K is the
-   usual FDC+ speed.
+   usual FDC+ speed. If you don't know it, choose **Auto** (see below).
 
 ### Step 1: Is the server answering?
 
 Click the big green **START** button. The tester asks the server for its
 status four times a second.
+
+If **Speed** is **Auto**, START first finds the server's speed: it tries each
+speed, starting with 403.2K, and the list shows the result of every try. When
+the server answers, the search stops and **Speed** switches to the speed that
+worked; read the results, then press START again to begin asking for status.
+If no speed works, press START to try again.
+Finding the speed can take several seconds; press **STOP** to give up.
 
 - **Yes! The server is answering.** Everything is connected correctly. The
   **Answered** count goes up, and the green lights under **Disks loaded**
