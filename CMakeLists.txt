@@ -40,6 +40,8 @@ FetchContent_Declare(fltk
   GIT_REPOSITORY https://github.com/fltk/fltk.git
   GIT_TAG        release-1.4.5
   GIT_SHALLOW    TRUE
+  # Fix for recent MSVC; see tools/patch-fltk.cmake.
+  PATCH_COMMAND  ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_SOURCE_DIR}/tools/patch-fltk.cmake
 )
 FetchContent_MakeAvailable(fltk)
 
