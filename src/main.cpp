@@ -15,8 +15,12 @@
 #include <FL/fl_ask.H>
 #include <FL/fl_draw.H>
 
+#include <atomic>
+#include <chrono>
 #include <cstdio>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -52,6 +56,11 @@ const BaudRate BAUD_RATES[] = {
     {57600, "57.6K"},   {38400, "38.4K"},   {19200, "19.2K"},   {9600, "9.6K"},
 };
 constexpr int NUM_BAUD_RATES = sizeof(BAUD_RATES) / sizeof(BAUD_RATES[0]);
+
+// The Speed menu holds "Auto" first, then BAUD_RATES in order.
+constexpr int AUTO_BAUD = 0;
+constexpr auto PROBE_TIMEOUT = std::chrono::milliseconds(400);
+constexpr int PROBE_TRIES = 2;     // the first may only resync the server
 
 // Altair disks have 137 byte sectors.
 struct DiskType {
@@ -163,6 +172,17 @@ private:
 
     void scanSerialPorts();
     void connect(bool reportErrors);
+    bool autoSelected() const { return baud_->value() <= AUTO_BAUD; }
+    bool portChosen() const
+    {
+        return serialPort_->value() >= 0 && serialPort_->value() < static_cast<int>(portNames_.size());
+    }
+    void startSearch();
+    void searchSpeeds(std::string port);
+    void cancelSearch();
+    void finishSearch();
+    void searchLog(const std::string& line);   // caller must hold searchMutex_
+    void addLogLine(const std::string& line);
     void updateTrackRange();
     void refresh();
     void refreshStat(const ClientView& v);
@@ -206,6 +226,22 @@ private:
     Fl_Button* readTrack_ = nullptr;
     Fl_Box* readMessage_ = nullptr;
     Fl_Box* readDetail_ = nullptr;
+
+    // Automatic speed search, run on its own thread. The fields below the
+    // mutex are shared with that thread.
+    std::thread searchThread_;
+    std::atomic<bool> searchCancel_{false};
+    bool searching_ = false;
+    bool searchNoAnswer_ = false;      // the last search found no speed
+    std::string searchFoundSpeed_;     // speed the last search found, until START
+    std::mutex searchMutex_;
+    bool searchDone_ = false;
+    std::string searchTrying_;
+    std::string searchOpenError_;      // first port open failure
+    bool searchOpened_ = false;        // the port opened at some speed
+    int searchFound_ = -1;
+    std::unique_ptr<Transport> searchTransport_;
+    std::vector<std::string> searchLog_;    // lines for the list, not yet shown
 
     std::vector<std::string> portNames_;
     std::string serialName_;
@@ -260,10 +296,12 @@ void App::buildWindow()
 
     whiteLabel(354, 44, 50, 30, "Speed");
     baud_ = new Fl_Choice(404, 44, 100, 30);
-    baud_->tooltip("Must be the same speed (baud rate) the server uses");
+    baud_->tooltip("Must be the same speed (baud rate) the server uses.\n"
+                   "With Auto, START tries each speed until the server answers.");
+    baud_->add("Auto");
     for (const auto& b : BAUD_RATES)
         baud_->add(b.label);
-    baud_->value(0);
+    baud_->value(AUTO_BAUD);
     baud_->callback(onConnectionChange, this);
 
     auto* rescan = new Fl_Button(WIN_W - MARGIN - 112, 44, 112, 30, "Find Ports");
@@ -384,8 +422,18 @@ void App::loadPreferences()
     prefs_.get("SerialPort", buf, "", sizeof(buf));
     serialName_ = buf;
 
-    prefs_.get("BaudIndex", value, 0);
-    baud_->value(value >= 0 && value < NUM_BAUD_RATES ? value : 0);
+    // "Baud" is the rate, 0 for Auto. Older versions saved "BaudIndex", an
+    // index into BAUD_RATES.
+    int choice = AUTO_BAUD;
+    if (prefs_.entryExists("Baud")) {
+        prefs_.get("Baud", value, 0);
+        for (int i = 0; i < NUM_BAUD_RATES; ++i)
+            if (BAUD_RATES[i].rate == value)
+                choice = i + 1;
+    } else if (prefs_.get("BaudIndex", value, -1) && value >= 0 && value < NUM_BAUD_RATES) {
+        choice = value + 1;
+    }
+    baud_->value(choice);
 
     prefs_.get("Drive", value, 0);
     drive_->value(value >= 0 && value < NUM_DRIVES ? value : 0);
@@ -404,7 +452,8 @@ void App::savePreferences()
 {
     if (!serialName_.empty())
         prefs_.set("SerialPort", serialName_.c_str());
-    prefs_.set("BaudIndex", baud_->value());
+    int choice = baud_->value();
+    prefs_.set("Baud", choice > AUTO_BAUD ? BAUD_RATES[choice - 1].rate : 0);
     prefs_.set("Drive", drive_->value());
     prefs_.set("DiskType", diskType_->value());
     prefs_.set("Track", static_cast<int>(track_->value()));
@@ -429,7 +478,10 @@ void App::scanSerialPorts()
 
 void App::connect(bool reportErrors)
 {
+    cancelSearch();
     client_.stop();
+    searchNoAnswer_ = false;
+    searchFoundSpeed_.clear();
 
     int idx = serialPort_->value();
     if (idx < 0 || idx >= static_cast<int>(portNames_.size())) {
@@ -438,7 +490,10 @@ void App::connect(bool reportErrors)
         return;
     }
     serialName_ = portNames_[idx];
-    const BaudRate& b = BAUD_RATES[baud_->value() < 0 ? 0 : baud_->value()];
+    errorStatus_.clear();
+    if (autoSelected())
+        return;     // START finds the speed
+    const BaudRate& b = BAUD_RATES[baud_->value() - 1];
 
     std::string error;
     auto transport = openSerial(serialName_, b.rate, b.label, error);
@@ -452,6 +507,151 @@ void App::connect(bool reportErrors)
 
     errorStatus_.clear();
     client_.start(std::move(transport));
+}
+
+void App::startSearch()
+{
+    searching_ = true;
+    searchNoAnswer_ = false;
+    searchCancel_ = false;
+    {
+        std::lock_guard<std::mutex> lock(searchMutex_);
+        searchDone_ = false;
+        searchTrying_.clear();
+        searchOpenError_.clear();
+        searchOpened_ = false;
+        searchFound_ = -1;
+        searchTransport_.reset();
+        searchLog_.clear();
+    }
+    errorStatus_.clear();
+    addLogLine("        AUTO  Finding the speed on " + serialName_);
+    searchThread_ = std::thread(&App::searchSpeeds, this, serialName_);
+}
+
+// Search thread: open the port at each speed and ask for STAT until the
+// server answers. Leaves the open port in searchTransport_ when it does.
+void App::searchSpeeds(std::string port)
+{
+    for (int i = 0; i < NUM_BAUD_RATES && !searchCancel_; ++i) {
+        const BaudRate& b = BAUD_RATES[i];
+        char speed[16];
+        std::snprintf(speed, sizeof(speed), "%-7s", b.label);
+        {
+            std::lock_guard<std::mutex> lock(searchMutex_);
+            searchTrying_ = b.label;
+        }
+
+        std::string error;
+        auto transport = openSerial(port, b.rate, b.label, error);
+        if (!transport) {
+            // Some adapters cannot do every speed; only report if none open.
+            std::lock_guard<std::mutex> lock(searchMutex_);
+            if (searchOpenError_.empty())
+                searchOpenError_ = error;
+            searchLog(std::string(speed) + "CANNOT OPEN: " + error);
+            continue;
+        }
+        {
+            std::lock_guard<std::mutex> lock(searchMutex_);
+            searchOpened_ = true;
+        }
+
+        for (int t = 0; t < PROBE_TRIES && !searchCancel_; ++t) {
+            auto start = std::chrono::steady_clock::now();
+            StatResult r = probeStat(*transport, PROBE_TIMEOUT);
+            auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - start).count();
+            std::lock_guard<std::mutex> lock(searchMutex_);
+            if (searchCancel_)
+                return;
+            std::string line = std::string(speed) + "try " + std::to_string(t + 1) + ": ";
+            if (r == StatResult::NoAnswer) {
+                searchLog(line + "NO ANSWER");
+            } else if (r == StatResult::Bad) {
+                searchLog(line + "GARBLED ANSWER");
+            } else {
+                searchLog(line + "OK  (" + std::to_string(ms) + " ms)");
+                searchFound_ = i;
+                searchTransport_ = std::move(transport);
+                searchDone_ = true;
+                return;
+            }
+        }
+    }
+    std::lock_guard<std::mutex> lock(searchMutex_);
+    searchDone_ = true;
+}
+
+void App::searchLog(const std::string& line)
+{
+    searchLog_.push_back("        AUTO  " + line);
+}
+
+void App::addLogLine(const std::string& line)
+{
+    log_->add(line.c_str());
+    while (log_->size() > MAX_LOG_LINES)
+        log_->remove(1);
+    log_->bottomline(log_->size());
+}
+
+void App::cancelSearch()
+{
+    if (!searching_)
+        return;
+    searchCancel_ = true;
+    if (searchThread_.joinable())
+        searchThread_.join();
+    searching_ = false;
+    std::lock_guard<std::mutex> lock(searchMutex_);
+    for (const auto& line : searchLog_)
+        addLogLine(line);
+    searchLog_.clear();
+    addLogLine("        AUTO  Stopped");
+    searchTransport_.reset();
+}
+
+// Called from the timer: once the search thread is done, use what it found.
+void App::finishSearch()
+{
+    std::unique_ptr<Transport> transport;
+    int found;
+    bool opened;
+    std::string openError;
+    {
+        std::lock_guard<std::mutex> lock(searchMutex_);
+        for (const auto& line : searchLog_)
+            addLogLine(line);
+        searchLog_.clear();
+        if (!searchDone_)
+            return;
+        transport = std::move(searchTransport_);
+        found = searchFound_;
+        opened = searchOpened_;
+        openError = searchOpenError_;
+    }
+    searchThread_.join();
+    searching_ = false;
+
+    if (transport) {
+        addLogLine(std::string("        AUTO  Using ") + BAUD_RATES[found].label);
+        baud_->value(found + 1);
+        errorStatus_.clear();
+        client_.start(std::move(transport));
+        searchFoundSpeed_ = BAUD_RATES[found].label;   // wait for START
+        return;
+    }
+    if (!opened) {
+        addLogLine("        AUTO  The port would not open at any speed");
+        errorStatus_ = openError;
+        fl_alert("%s\n\nIs another program (such as the drive server) using this port?",
+                 openError.c_str());
+        return;
+    }
+    addLogLine("        AUTO  No answer at any speed");
+    searchNoAnswer_ = true;
+    errorStatus_ = "No answer at any speed. Check the server, the cable, and the serial port.";
 }
 
 void App::updateTrackRange()
@@ -474,7 +674,14 @@ void App::onRescan(Fl_Widget*, void* app)
 void App::onStartStop(Fl_Widget*, void* app)
 {
     auto* self = static_cast<App*>(app);
-    self->client_.setPolling(!self->client_.view().polling);
+    if (self->searching_)
+        self->cancelSearch();
+    else if (self->autoSelected() && !self->client_.view().running)
+        self->startSearch();
+    else {
+        self->searchFoundSpeed_.clear();
+        self->client_.setPolling(!self->client_.view().polling);
+    }
     self->refresh();
 }
 
@@ -512,11 +719,20 @@ void App::onAbout(Fl_Widget*, void*)
 // Copy the client's state onto the widgets.
 void App::refresh()
 {
+    if (searching_)
+        finishSearch();
+
     ClientView v = client_.view();
 
     rxLed_->set(v.receiving ? LED_GREEN : LED_OFF);
 
     std::string status = v.running ? v.status : errorStatus_;
+    if (searching_) {
+        std::lock_guard<std::mutex> lock(searchMutex_);
+        status = "Finding the speed: trying " + searchTrying_ + " on " + serialName_ + "...";
+    }
+    if (!v.running && status.empty() && autoSelected() && portChosen())
+        status = serialName_ + ", speed Auto";
     if (status.empty())
         status = v.status;
     if (!v.running && status.empty())
@@ -529,15 +745,17 @@ void App::refresh()
 
 void App::refreshStat(const ClientView& v)
 {
-    if (v.running)
+    bool canSearch = autoSelected() && portChosen();
+    if (v.running || searching_ || canSearch)
         startStop_->activate();
     else
         startStop_->deactivate();
 
-    const char* label = v.polling ? "STOP" : "START";
+    bool busy = v.polling || searching_;
+    const char* label = busy ? "STOP" : "START";
     if (std::string(startStop_->label()) != label) {
         startStop_->label(label);
-        startStop_->color(v.polling ? BUTTON_STOP : BUTTON_GO);
+        startStop_->color(busy ? BUTTON_STOP : BUTTON_GO);
         startStop_->redraw();
     }
 
@@ -549,7 +767,17 @@ void App::refreshStat(const ClientView& v)
 
     std::string message;
     Fl_Color color = FL_WHITE;
-    if (!v.running) {
+    if (searching_) {
+        message = "Finding the server's speed...";
+    } else if (!v.running && searchNoAnswer_) {
+        message = "The server did not answer at any speed. Press START to try again.";
+        color = TEXT_BAD;
+    } else if (v.running && !searchFoundSpeed_.empty()) {
+        message = "Found the server at " + searchFoundSpeed_ + ". Press START to begin.";
+        color = TEXT_GOOD;
+    } else if (!v.running && canSearch) {
+        message = "Press START to find the server's speed.";
+    } else if (!v.running) {
         message = "Choose the serial port and speed above.";
     } else {
         switch (v.lastStat) {
@@ -661,6 +889,7 @@ void App::close()
     if (Fl::event() == FL_SHORTCUT && Fl::event_key() == FL_Escape)
         return;
 
+    cancelSearch();
     savePreferences();
     client_.stop();
     window_->hide();

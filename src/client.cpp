@@ -24,6 +24,7 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
+constexpr size_t MSG_LENGTH = 10;
 constexpr size_t COMMAND_LENGTH = 8;        // does not include checksum bytes
 constexpr int IDLE_WAIT_MS = 10;
 constexpr auto RECEIVE_LIGHT_TIME = std::chrono::seconds(3);
@@ -81,6 +82,40 @@ std::string describeMounted(uint16_t mounted)
         }
     }
     return (count == 1 ? "Disk in drive " : "Disks in drives ") + s;
+}
+
+StatResult probeStat(Transport& transport, std::chrono::milliseconds timeout)
+{
+    uint8_t junk[256];
+    while (transport.read(junk, sizeof(junk), 0) > 0) {
+    }
+
+    uint8_t cmd[MSG_LENGTH];
+    std::memcpy(cmd, "STAT", 4);
+    putWord(cmd + 4, NO_DRIVE_SELECTED);
+    putWord(cmd + 6, 0);
+    putWord(cmd + 8, checksum(cmd, COMMAND_LENGTH));
+    if (!transport.write(cmd, sizeof(cmd)))
+        return StatResult::NoAnswer;
+
+    uint8_t rsp[MSG_LENGTH];
+    size_t got = 0;
+    auto deadline = Clock::now() + timeout;
+    while (got < sizeof(rsp)) {
+        auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - Clock::now()).count();
+        if (remaining <= 0)
+            break;
+        int n = transport.read(rsp + got, sizeof(rsp) - got, static_cast<int>(remaining));
+        if (n < 0)
+            break;
+        got += static_cast<size_t>(n);
+    }
+    if (got == 0)
+        return StatResult::NoAnswer;
+    bool good = got == sizeof(rsp) && std::memcmp(rsp, "STAT", 4) == 0
+        && checksum(rsp, COMMAND_LENGTH) == getWord(rsp + 8);
+    return good ? StatResult::Ok : StatResult::Bad;
 }
 
 Client::~Client()
